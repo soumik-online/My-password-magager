@@ -31,7 +31,7 @@ try{await tx(async()=>{await query('CREATE SCHEMA IF NOT EXISTS mpm_private');aw
 const now=()=>new Date().toISOString(), sha=s=>createHash('sha256').update(s).digest('hex'), rnd=()=>randomBytes(32).toString('hex');
 // A distinct source bundle gets one version. Restarts and identical redeploys reuse it.
 const releaseHtml=readFileSync(join(root,'index.html'),'utf8');
-const bundleHash=createHash('sha256');for(const file of ['index.html','server.mjs','privacy.html','terms.html','admin.html','report.mjs','package.json','launchericon-192x192.png','launchericon-512x512.png']){bundleHash.update(file+'\0');try{bundleHash.update(readFileSync(join(root,file)))}catch(e){if(e.code!=='ENOENT')throw e}}const releaseDigest=bundleHash.digest('hex');
+const bundleHash=createHash('sha256');for(const file of ['index.html','server.mjs','privacy.html','terms.html','report.mjs','package.json','launchericon-192x192.png','launchericon-512x512.png']){bundleHash.update(file+'\0');try{bundleHash.update(readFileSync(join(root,file)))}catch(e){if(e.code!=='ENOENT')throw e}}const releaseDigest=bundleHash.digest('hex');
 const release=await tx(async()=>{await query('SELECT pg_advisory_xact_lock(5040921)');let row=await one('SELECT version FROM mpm_private.releases WHERE digest=?',releaseDigest);if(!row){row=await one('SELECT COALESCE(MAX(version),920)+1 AS version FROM mpm_private.releases');await query('INSERT INTO mpm_private.releases(version,digest,html,created) VALUES(?,?,?,?)',row.version,releaseDigest,releaseHtml,now())}return '5.0.'+row.version});
 const releaseRoute=/^\/releases\/(5\.0\.(\d+))\/$/;
 function renderRelease(html,version,base){return html.replaceAll('__MPM_VERSION__',version).replaceAll('__MPM_MANIFEST__',base+'manifest.json')}
@@ -52,9 +52,28 @@ const digest=(e,p,c)=>createHmac('sha256',secret).update(e+'|'+p+'|'+c).digest('
 async function sendOtp(e,p){if(!process.env.BREVO_API_KEY||!process.env.MAIL_FROM)throw Error('Email service not configured by owner');limit('otp:'+e,3,15*60000);const k=e+'|'+p,code=String(randomInt(0,1000000)).padStart(6,'0');const v={hash:digest(e,p,code),end:Date.now()+10*60000,tries:0};otp.set(k,v);try{const r=await fetch('https://api.brevo.com/v3/smtp/email',{method:'POST',headers:{'api-key':process.env.BREVO_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({sender:{email:process.env.MAIL_FROM,name:'My Password Manager'},to:[{email:e}],subject:'My Password Manager verification code',textContent:`Your ${p} verification code is ${code}. It expires in 10 minutes. Never share this code, including with the owner.`}),signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('Email could not be sent; contact owner');}catch(err){if(otp.get(k)===v)otp.delete(k);throw err}}
 function verify(e,p,c){const k=e+'|'+p,v=otp.get(k);if(!v||v.end<Date.now()||v.tries>=5)throw Error('Code expired; request a new one');v.tries++;if(!same(v.hash,digest(e,p,String(c))))throw Error('Invalid verification code');otp.delete(k)}
 function cookie(res,role,token='',age=0){res.setHeader('Set-Cookie',`${role==='admin'?'mpm_owner':'mpm_session'}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}${secure?'; Secure':''}`)}
-async function issue(res,e,role='user'){const t=rnd(),seconds=role==='admin'?3600:30*86400;(await query('INSERT INTO mpm_private.sessions VALUES(?,?,?,?)',sha(t),e,role,Date.now()+seconds*1000));cookie(res,role,t,seconds)}
-function token(req,role){return (req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith((role==='admin'?'mpm_owner':'mpm_session')+'='))?.split('=')[1]||''}
-async function auth(req,role='user'){const s=(await one('SELECT * FROM mpm_private.sessions WHERE token=? AND role=? AND expires>?',sha(token(req,role)),role,Date.now()));if(!s||role==='user'&&!await get(s.email))throw Object.assign(Error('Sign in required'),{status:401});return s.email}
+async function issue(res,e,role='user',req=null){
+ if(!['user','admin'].includes(role)||role==='admin'&&e!=='owner')throw Error('Invalid session role');
+ const previous=req&&token(req,role);
+ if(previous)await query('DELETE FROM mpm_private.sessions WHERE token=? AND role=?',sha(previous),role);
+ const t=rnd(),seconds=role==='admin'?3600:30*86400;
+ await query('INSERT INTO mpm_private.sessions VALUES(?,?,?,?)',sha(t),e,role,Date.now()+seconds*1000);
+ cookie(res,role,t,seconds);
+}
+function token(req,role){
+ if(!['user','admin'].includes(role))return '';
+ const name=role==='admin'?'mpm_owner':'mpm_session';
+ const value=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(name+'='))?.slice(name.length+1)||'';
+ return /^[a-f0-9]{64}$/.test(value)?value:'';
+}
+async function auth(req,role='user'){
+ const t=token(req,role);
+ const denied=()=>Object.assign(Error('Sign in required'),{status:401});
+ if(!t)throw denied();
+ const s=await one('SELECT email,role,expires FROM mpm_private.sessions WHERE token=? AND role=? AND expires>?',sha(t),role,Date.now());
+ if(!s||s.role!==role||role==='admin'&&s.email!=='owner'||role==='user'&&!await get(s.email))throw denied();
+ return s.email;
+}
 async function revoke(e){(await query('DELETE FROM mpm_private.sessions WHERE email=? AND role=\'user\'',e))}
 function vaultOf(v){if(typeof v!=='string'||v.length>20_000_000)throw Error('Invalid vault');const o=JSON.parse(v);if(o.format!=='KEYVORNIX'||o.version!==1||o.iterations!==600000||typeof o.ciphertext!=='string'||typeof o.salt!=='string'||typeof o.iv!=='string')throw Error('Invalid encrypted vault');return v}
 function send(res,obj,status=200){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(obj))}
@@ -101,8 +120,7 @@ async function googleSignIn(req,res,p){
    u={vault};link={email:p.email,subject:p.sub,sealed};created=true;await log(p.email,'registered_google');
   }
   const vaultSecret=unwrapGoogleSecret(link);
-  const previous=token(req,'user');if(previous)await query('DELETE FROM mpm_private.sessions WHERE token=? AND role=\'user\'',sha(previous));
-  await issue(res,p.email);await log(p.email,'login_google');
+  await issue(res,p.email,'user',req);await log(p.email,'login_google');
   return {email:p.email,registered:true,googleOnly:true,created,vault:u.vault,vaultSecret,resetPin:p.intent==='pin'};
  });
 }
@@ -164,7 +182,7 @@ if(req.method==='GET'&&path==='/.well-known/assetlinks.json'){
 }
 if(req.method==='GET'&&['/privacy.html','/terms.html'].includes(path)){res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(readFileSync(join(root,path.slice(1))));}
 if(req.method==='GET'&&path==='/oauth/google/callback')return await driveCallback(req,res);
-if(req.method==='GET'&&['/admin','/admin.html'].includes(path)){res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(readFileSync(join(root,'admin.html')))}
+if(req.method==='GET'&&['/admin','/admin.html'].includes(path)){res.setHeader('Content-Type','text/html; charset=utf-8');res.setHeader('X-MPM-App','1');return res.end(renderRelease(releaseHtml,release,'/'))}
 if(req.method==='GET'&&path==='/healthz'){res.setHeader('X-MPM-Health','ready');return send(res,{ready:true})}
 if(req.method==='GET'&&['/','/index.html'].includes(path)){res.setHeader('X-MPM-App','1');res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(renderRelease(releaseHtml,release,'/'))}
 if(req.method==='GET'&&releaseRoute.test(path)){const m=path.match(releaseRoute);const row=await one('SELECT html FROM mpm_private.releases WHERE version=?',m[2]);if(!row)return send(res,{error:'Version not found'},404);res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(renderRelease(row.html,m[1],path))}
@@ -184,16 +202,16 @@ if(path.startsWith('/api/drive/'))return await driveApi(req,res,path,b);
 const respond=(obj,status=200)=>({obj,status});
 const execute=async()=>{
 if(path==='/api/otp'){const e=emailOf(b.email),p=b.purpose;if(!['register','reset'].includes(p))throw Error('Invalid purpose');if((p==='register'&&!await get(e))||(p==='reset'&&await get(e)))await sendOtp(e,p);return respond({ok:true})}
-if(path==='/api/register'){const e=emailOf(b.email),p=proofOf(b.proof),v=vaultOf(b.vault);if(await get(e))throw Error('Account already registered');verify(e,'register',b.code);(await query('INSERT INTO mpm_private.users VALUES(?,?,?,?,?)',e,hashProof(p),v,now(),now()));await log(e,'registered');await issue(res,e);return respond({ok:true})}
-if(path==='/api/login'){const e=emailOf(b.email),p=proofOf(b.proof);limit('login:'+e,8,15*60000);const u=await get(e);if(!u||!check(p,u.proof))throw Object.assign(Error('Incorrect email or password. For Google accounts use Continue with Google.'),{status:401});if(await googleLink(e))throw Object.assign(Error('Use Continue with Google for this account.'),{status:401});await issue(res,e);await log(e,'login');return respond({email:e,vault:u.vault})}
-if(path==='/api/reset'){const e=emailOf(b.email),p=proofOf(b.proof),v=vaultOf(b.vault);const u=await get(e);if(!u)throw Error('Unable to reset');if(await googleLink(e))throw Error('Google accounts recover access using Continue with Google. No password reset is needed.');if(sha(u.vault)!==b.previous)throw Error('Vault changed; retry recovery');verify(e,'reset',b.code);(await query('UPDATE mpm_private.users SET proof=?,vault=?,updated=? WHERE email=?',hashProof(p),v,now(),e));await revoke(e);await log(e,'password_reset');await issue(res,e);return respond({ok:true})}
+if(path==='/api/register'){const e=emailOf(b.email),p=proofOf(b.proof),v=vaultOf(b.vault);if(await get(e))throw Error('Account already registered');verify(e,'register',b.code);(await query('INSERT INTO mpm_private.users VALUES(?,?,?,?,?)',e,hashProof(p),v,now(),now()));await log(e,'registered');await issue(res,e,'user',req);return respond({ok:true})}
+if(path==='/api/login'){const e=emailOf(b.email),p=proofOf(b.proof);limit('login:'+e,8,15*60000);const u=await get(e);if(!u||!check(p,u.proof))throw Object.assign(Error('Incorrect email or password. For Google accounts use Continue with Google.'),{status:401});if(await googleLink(e))throw Object.assign(Error('Use Continue with Google for this account.'),{status:401});await issue(res,e,'user',req);await log(e,'login');return respond({email:e,vault:u.vault})}
+if(path==='/api/reset'){const e=emailOf(b.email),p=proofOf(b.proof),v=vaultOf(b.vault);const u=await get(e);if(!u)throw Error('Unable to reset');if(await googleLink(e))throw Error('Google accounts recover access using Continue with Google. No password reset is needed.');if(sha(u.vault)!==b.previous)throw Error('Vault changed; retry recovery');verify(e,'reset',b.code);(await query('UPDATE mpm_private.users SET proof=?,vault=?,updated=? WHERE email=?',hashProof(p),v,now(),e));await revoke(e);await log(e,'password_reset');await issue(res,e,'user',req);return respond({ok:true})}
 if(path==='/api/recovery-vault'){const e=emailOf(b.email),v=otp.get(e+'|reset');if(!v||v.end<Date.now()||v.tries>=5)throw Error('Request a new code');v.tries++;if(!same(v.hash,digest(e,'reset',String(b.code))))throw Error('Invalid code');const u=await get(e);if(!u)throw Error('Unable to recover');if(await googleLink(e))throw Error('Use Continue with Google to recover this account.');return respond({vault:u.vault})}
 if(path==='/api/save'){const e=await auth(req),v=vaultOf(b.vault),u=await get(e);if(sha(u.vault)!==b.previous)throw Object.assign(Error('Vault changed on another device; sign in again'),{status:409});if(await googleLink(e)&&JSON.parse(v).salt!==JSON.parse(u.vault).salt)throw Error('Google vault key cannot be changed by this operation.');(await query('UPDATE mpm_private.users SET vault=?,updated=? WHERE email=?',v,now(),e));scheduleReport();return respond({ok:true})}
-if(path==='/api/change'){const e=await auth(req),u=await get(e),old=proofOf(b.old),p=proofOf(b.proof),v=vaultOf(b.vault);if(await googleLink(e))throw Error('This account uses Google sign-in, not a master password.');if(!check(old,u.proof)||sha(u.vault)!==b.previous)throw Error('Credential or vault changed');(await query('UPDATE mpm_private.users SET proof=?,vault=?,updated=? WHERE email=?',hashProof(p),v,now(),e));await revoke(e);await issue(res,e);await log(e,'password_changed');return respond({ok:true})}
+if(path==='/api/change'){const e=await auth(req),u=await get(e),old=proofOf(b.old),p=proofOf(b.proof),v=vaultOf(b.vault);if(await googleLink(e))throw Error('This account uses Google sign-in, not a master password.');if(!check(old,u.proof)||sha(u.vault)!==b.previous)throw Error('Credential or vault changed');(await query('UPDATE mpm_private.users SET proof=?,vault=?,updated=? WHERE email=?',hashProof(p),v,now(),e));await revoke(e);await issue(res,e,'user',req);await log(e,'password_changed');return respond({ok:true})}
 if(path==='/api/delete/prepare'){const e=await auth(req);limit('delete-prepare:'+e,5,15*60000);const u=await get(e);if(await googleLink(e)){const key=sha(token(req,'user')),p=googleDeletePermits.get(key);if(!p||p.email!==e||p.expires<Date.now())throw Error('Verify your Google account again before deleting.');googleDeletePermits.delete(key)}else if(!check(proofOf(b.proof),u.proof))throw Error('Incorrect password');const code='DELETE-'+randomBytes(6).toString('hex').toUpperCase(),key=sha(token(req,'user'));for(const [k,v] of deleteChallenges)if(v.expires<Date.now())deleteChallenges.delete(k);if(deleteChallenges.size>=10000)throw Error('Try again later');deleteChallenges.set(key,{email:e,codeHash:sha(code),proofHash:sha(u.proof),expires:Date.now()+300000,tries:0});return respond({ok:true,code})}
 if(path==='/api/delete'){const e=await auth(req),key=sha(token(req,'user')),c=deleteChallenges.get(key),u=await get(e);limit('delete-confirm:'+e,10,15*60000);if(!c||c.email!==e||c.expires<Date.now()||c.tries>=5||c.proofHash!==sha(u.proof)){deleteChallenges.delete(key);throw Error('Confirmation expired. Verify password again.')}c.tries++;if(typeof b.code!=='string'||b.code.length>40||!same(sha(b.code),c.codeHash))throw Error('Incorrect confirmation code');deleteChallenges.delete(key);await deleteUser(e);cookie(res,'user');return respond({ok:true})}
-if(path==='/api/logout'){deleteChallenges.delete(sha(token(req,'user')));googleDeletePermits.delete(sha(token(req,'user')));(await query('DELETE FROM mpm_private.sessions WHERE token=?',sha(token(req,'user'))));cookie(res,'user');return respond({ok:true})}
-if(path==='/api/admin/login'){limit('owner:'+ip,5,15*60000);if(!process.env.ADMIN_PASSWORD||process.env.ADMIN_PASSWORD.length<16||typeof b.password!=='string'||!same(sha(b.password),sha(process.env.ADMIN_PASSWORD)))throw Object.assign(Error('Owner login failed'),{status:401});await issue(res,'owner','admin');return respond({ok:true})}
+if(path==='/api/logout'){deleteChallenges.delete(sha(token(req,'user')));googleDeletePermits.delete(sha(token(req,'user')));(await query('DELETE FROM mpm_private.sessions WHERE token=? AND role=\'user\'',sha(token(req,'user'))));cookie(res,'user');return respond({ok:true})}
+if(path==='/api/admin/login'){limit('owner:'+ip,5,15*60000);if(!process.env.ADMIN_PASSWORD||process.env.ADMIN_PASSWORD.length<16||typeof b.password!=='string'||!same(sha(b.password),sha(process.env.ADMIN_PASSWORD)))throw Object.assign(Error('Owner login failed'),{status:401});await issue(res,'owner','admin',req);return respond({ok:true})}
 if(path==='/api/admin/logout'){(await query('DELETE FROM mpm_private.sessions WHERE token=? AND role=\'admin\'',sha(token(req,'admin'))));cookie(res,'admin');return respond({ok:true})}
 if(path==='/api/admin/delete'){await auth(req,'admin');const e=emailOf(b.email);if(!await get(e))throw Error('Account not found');await deleteUser(e);return respond({ok:true})}
 if(path==='/api/admin/help'){await auth(req,'admin');const e=emailOf(b.email);if(!await get(e))throw Error('Account not found');await sendOtp(e,'reset');await log(e,'recovery_email_sent');return respond({ok:true})}
